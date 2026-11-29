@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+from config import DOWNLOAD_LIMIT, UPLOAD_LIMIT
+
 DB_PATH = Path("proxy_guard.db")
 
 
@@ -51,8 +53,15 @@ def init_db() -> None:
             """
         )
 
+        # Migrate a previously configured nonzero /speed value when adding
+        # directional settings to an existing database.
+        legacy = conn.execute(
+            "SELECT value FROM settings WHERE key = 'speed_limit_mbps'"
+        ).fetchone()
+        legacy_rate = int(float(legacy["value"]) * 1_000_000 / 8) if legacy else 0
         defaults = {
-            "speed_limit_mbps": "0",
+            "upload_limit_bps": str(legacy_rate or UPLOAD_LIMIT),
+            "download_limit_bps": str(legacy_rate or DOWNLOAD_LIMIT),
             "alert_threshold_mb": "500",
             "alert_window_minutes": "10",
             "last_alert_ts": "0",

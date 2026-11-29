@@ -1,9 +1,12 @@
 import os
 import time
+import asyncio
 from datetime import datetime, time as dt_time, timedelta, timezone
 
 from dotenv import load_dotenv
+from config import DOWNLOAD_LIMIT, UPLOAD_LIMIT
 from telegram import Update
+from telegram.error import NetworkError
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 from db import (
@@ -31,6 +34,18 @@ TZ_OFFSET_HOURS = int(os.getenv("TZ_OFFSET_HOURS", "3"))
 LOCAL_TZ = timezone(timedelta(hours=TZ_OFFSET_HOURS))
 
 proxy: AsyncProxyServer | None = None
+
+
+async def send_telegram_message(context: ContextTypes.DEFAULT_TYPE, **kwargs) -> None:
+    """Retry transient Telegram transport failures without failing the job."""
+    for attempt in range(3):
+        try:
+            await context.bot.send_message(**kwargs)
+            return
+        except NetworkError:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(2 ** attempt)
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -119,8 +134,9 @@ async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny_if_not_admin(update):
         return
     if not context.args:
-        cur = float(get_setting("speed_limit_mbps", "0"))
-        status = "مفتوحة (بدون حد)" if cur <= 0 else f"{cur:g} Mbps"
+        up = int(get_setting("upload_limit_bps", str(UPLOAD_LIMIT)))
+        down = int(get_setting("download_limit_bps", str(DOWNLOAD_LIMIT)))
+        status = f"رفع {up / 1024:g} KB/s، تنزيل {down / 1024:g} KB/s"
         await update.message.reply_text(
             f"⚡ السرعة الحالية: *{status}*\nلتغييرها: `/speed 5` أو `/speed 0`",
             parse_mode="Markdown",
@@ -136,11 +152,28 @@ async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     set_setting("speed_limit_mbps", str(mbps))
+    rate = max(0, int(mbps * 1_000_000 / 8))
+    set_setting("upload_limit_bps", str(rate))
+    set_setting("download_limit_bps", str(rate))
     if proxy:
-        proxy.limiter.set_limit_mbps(mbps)
+        proxy.set_legacy_limit_mbps(mbps)
 
     msg = "تم إلغاء حد السرعة." if mbps <= 0 else f"⚡ تم ضبط السرعة الثابتة على `{mbps:g} Mbps`."
     await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await deny_if_not_admin(update):
+        return
+    up = int(get_setting("upload_limit_bps", str(UPLOAD_LIMIT)))
+    down = int(get_setting("download_limit_bps", str(DOWNLOAD_LIMIT)))
+    await update.message.reply_text(
+        "⚙️ *إعدادات السرعة الحالية:*\n"
+        f"• الرفع: {up / 1024:g} KB/s\n"
+        f"• التنزيل: {down / 1024:g} KB/s\n"
+        "استخدم `/speed N` لضبط الحدين معاً بالميجابت، أو `/speed 0` لإلغاء الحدود.",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_devices(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -230,7 +263,6 @@ async def job_check_spike(context: ContextTypes.DEFAULT_TYPE) -> None:
     window_mb = window_bytes / (1024 * 1024)
 
     if window_mb >= threshold_mb and (now_ts - last_alert_ts) >= window_mins * 60:
-        set_setting("last_alert_ts", str(now_ts))
         today_date = get_today_date_str(TZ_OFFSET_HOURS)
         top = get_top_domains(today_date, limit=5)
 
@@ -243,16 +275,19 @@ async def job_check_spike(context: ContextTypes.DEFAULT_TYPE) -> None:
             for d, b in top:
                 lines.append(f"• `{d}` — {format_bytes(b)}")
 
-        await context.bot.send_message(
+        await send_telegram_message(
+            context,
             chat_id=ADMIN_CHAT_ID,
             text="\n".join(lines),
             parse_mode="Markdown",
         )
+        set_setting("last_alert_ts", str(now_ts))
 
 
 async def job_daily_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
     report = build_usage_report("ملخص الاستهلاك اليومي")
-    await context.bot.send_message(
+    await send_telegram_message(
+        context,
         chat_id=ADMIN_CHAT_ID,
         text=report,
         parse_mode="Markdown",
@@ -261,12 +296,14 @@ async def job_daily_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_startup(app: Application) -> None:
     global proxy
-    saved_mbps = float(get_setting("speed_limit_mbps", "0"))
+    upload_limit = int(get_setting("upload_limit_bps", str(UPLOAD_LIMIT)))
+    download_limit = int(get_setting("download_limit_bps", str(DOWNLOAD_LIMIT)))
     proxy = AsyncProxyServer(
         host=PROXY_HOST,
         port=PROXY_PORT,
         tz_offset_hours=TZ_OFFSET_HOURS,
-        initial_mbps=saved_mbps,
+        upload_limit=upload_limit,
+        download_limit=download_limit,
     )
     await proxy.start()
 
@@ -295,14 +332,29 @@ def main() -> None:
     app.add_handler(CommandHandler("unblock", cmd_unblock))
     app.add_handler(CommandHandler("blocked", cmd_blocked))
     app.add_handler(CommandHandler("speed", cmd_speed))
+    app.add_handler(CommandHandler(["settings", "get_speed"], cmd_settings))
     app.add_handler(CommandHandler("devices", cmd_devices))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("alert", cmd_alert))
 
-    app.job_queue.run_repeating(job_check_spike, interval=60, first=60)
+    if app.job_queue is None:
+        raise RuntimeError(
+            'JobQueue is unavailable. Install dependencies with '
+            '`python -m pip install -r requirements.txt`.'
+        )
+
+    job_options = {
+        "max_instances": 1,
+        "coalesce": True,
+        "misfire_grace_time": 120,
+    }
+    app.job_queue.run_repeating(
+        job_check_spike, interval=60, first=60, job_kwargs=job_options
+    )
     app.job_queue.run_daily(
         job_daily_summary,
         time=dt_time(hour=23, minute=55, tzinfo=LOCAL_TZ),
+        job_kwargs=job_options,
     )
 
     app.run_polling()

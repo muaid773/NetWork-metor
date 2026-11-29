@@ -4,68 +4,109 @@ from collections import defaultdict
 from typing import Dict, Set, Tuple
 from urllib.parse import urlsplit
 
+from config import DOWNLOAD_LIMIT, PROXY_CHUNK_SIZE, UPLOAD_LIMIT
 from db import flush_usage, get_today_date_str, list_blocked_domains
 
 
 class GlobalRateLimiter:
-    """مُحدّد سرعة ثابتة مشترك لجميع الاتصالات عبر Token Bucket."""
+    """Shared FIFO token bucket; one instance is shared by all pipes in a direction."""
 
-    def __init__(self, mbps: float = 0.0):
+    def __init__(self, rate_bps: int, chunk_size: int = PROXY_CHUNK_SIZE):
+        if rate_bps < 0 or chunk_size <= 0:
+            raise ValueError("rate_bps must be nonnegative and chunk_size positive")
+        self.rate_bps = rate_bps
+        self.capacity = float(chunk_size)
+        self.tokens = float(chunk_size) if rate_bps else 0.0
+        self.last_time = time.monotonic()
         self._lock = asyncio.Lock()
-        self.rate_bps = 0.0
-        self.capacity = 0.0
-        self.tokens = 0.0
-        self.last_time = time.monotonic()
-        self.set_limit_mbps(mbps)
-
-    def set_limit_mbps(self, mbps: float) -> None:
-        if mbps <= 0:
-            self.rate_bps = 0.0
-            self.capacity = 0.0
-            self.tokens = 0.0
-        else:
-            # تحويل من Megabits/sec إلى Bytes/sec
-            self.rate_bps = (mbps * 1_000_000) / 8.0
-            self.capacity = max(self.rate_bps, 32_768)
-            self.tokens = self.capacity
-        self.last_time = time.monotonic()
+        self._waiters: list[asyncio.Future] = []
 
     async def consume(self, num_bytes: int) -> None:
         if self.rate_bps <= 0 or num_bytes <= 0:
             return
+        if num_bytes > self.capacity:
+            raise ValueError("consume size exceeds configured chunk size")
 
-        while True:
+        loop = asyncio.get_running_loop()
+        ticket = loop.create_future()
+        async with self._lock:
+            self._waiters.append(ticket)
+            if len(self._waiters) == 1:
+                ticket.set_result(None)
+
+        try:
+            while True:
+                await ticket
+                async with self._lock:
+                    if not self._waiters or self._waiters[0] is not ticket:
+                        continue
+                    now = time.monotonic()
+                    self.tokens = min(self.capacity, self.tokens + (now - self.last_time) * self.rate_bps)
+                    self.last_time = now
+                    if self.tokens >= num_bytes:
+                        self.tokens -= num_bytes
+                        self._waiters.pop(0)
+                        self._wake_next()
+                        return
+                    delay = (num_bytes - self.tokens) / self.rate_bps
+                # No polling: wake when enough tokens should have accumulated.
+                await asyncio.sleep(delay)
+                # The ticket's future has already completed; replace it for the next wait.
+                async with self._lock:
+                    if ticket.done():
+                        ticket = loop.create_future()
+                        self._waiters[0] = ticket
+                        ticket.set_result(None)
+        finally:
+            if not ticket.cancelled():
+                ticket.cancel()
             async with self._lock:
-                if self.rate_bps <= 0:
-                    return
-                now = time.monotonic()
-                elapsed = now - self.last_time
-                self.last_time = now
-                self.tokens = min(self.capacity, self.tokens + elapsed * self.rate_bps)
+                if ticket in self._waiters:
+                    was_head = self._waiters[0] is ticket
+                    self._waiters.remove(ticket)
+                    if was_head:
+                        self._wake_next()
 
-                if self.tokens >= num_bytes:
-                    self.tokens -= num_bytes
-                    return
-
-                needed = num_bytes - self.tokens
-                wait_time = needed / self.rate_bps
-
-            await asyncio.sleep(min(wait_time, 0.25))
+    def _wake_next(self) -> None:
+        if self._waiters and not self._waiters[0].done():
+            self._waiters[0].set_result(None)
 
 
 class AsyncProxyServer:
-    def __init__(self, host: str, port: int, tz_offset_hours: int = 3, initial_mbps: float = 0.0):
+    def __init__(self, host: str, port: int, tz_offset_hours: int = 3,
+                 upload_limit: int = UPLOAD_LIMIT, download_limit: int = DOWNLOAD_LIMIT,
+                 chunk_size: int = PROXY_CHUNK_SIZE, initial_mbps: float | None = None):
         self.host = host
         self.port = port
         self.tz_offset_hours = tz_offset_hours
-        self.limiter = GlobalRateLimiter(initial_mbps)
-
+        self.chunk_size = chunk_size
+        self.upload_limiter = GlobalRateLimiter(upload_limit, chunk_size)
+        self.download_limiter = GlobalRateLimiter(download_limit, chunk_size)
+        # Retain compatibility with bot.py's existing Mbps setting/command.
+        self.limiter = self.upload_limiter
         self._blocked: Set[str] = set()
         self._domain_bytes: Dict[str, int] = defaultdict(int)
         self._client_bytes: Dict[str, int] = defaultdict(int)
         self._server: asyncio.AbstractServer | None = None
         self._flush_task: asyncio.Task | None = None
         self.reload_blocked_domains()
+        if initial_mbps is not None:
+            self.set_legacy_limit_mbps(initial_mbps)
+
+    def set_legacy_limit_mbps(self, mbps: float) -> None:
+        """Apply the legacy bot setting to both directions; zero means unlimited."""
+        rate = max(0, int(mbps * 1_000_000 / 8))
+        for limiter in (self.upload_limiter, self.download_limiter):
+            limiter.rate_bps = rate
+            limiter.tokens = limiter.capacity if rate else 0.0
+            limiter.last_time = time.monotonic()
+
+    async def _consume(self, limiter: GlobalRateLimiter, num_bytes: int) -> None:
+        remaining = num_bytes
+        while remaining and limiter.rate_bps > 0:
+            amount = min(remaining, self.chunk_size)
+            await limiter.consume(amount)
+            remaining -= amount
 
     def reload_blocked_domains(self) -> None:
         self._blocked = set(list_blocked_domains())
@@ -119,13 +160,14 @@ class AsyncProxyServer:
         writer: asyncio.StreamWriter,
         domain: str,
         client_ip: str,
+        limiter: GlobalRateLimiter,
     ) -> None:
         try:
             while True:
-                data = await reader.read(16384)
+                data = await reader.read(self.chunk_size)
                 if not data:
                     break
-                await self.limiter.consume(len(data))
+                await limiter.consume(len(data))
                 writer.write(data)
                 await writer.drain()
                 self._domain_bytes[domain] += len(data)
@@ -218,7 +260,7 @@ class AsyncProxyServer:
                     path += f"?{parsed_url.query}"
                 new_first = f"{method} {path} HTTP/1.1\r\n".encode("latin-1")
                 outgoing = new_first + rest_headers
-                await self.limiter.consume(len(outgoing))
+                await self._consume(self.upload_limiter, len(outgoing))
                 remote_writer.write(outgoing)
                 await remote_writer.drain()
                 self._domain_bytes[domain] += len(outgoing)
@@ -226,8 +268,8 @@ class AsyncProxyServer:
 
             # 3) تمرير البيانات بالاتجاهين مع احتساب الحجم وتطبيق حد السرعة
             await asyncio.gather(
-                self._pipe(client_reader, remote_writer, domain, client_ip),
-                self._pipe(remote_reader, client_writer, domain, client_ip),
+                self._pipe(client_reader, remote_writer, domain, client_ip, self.upload_limiter),
+                self._pipe(remote_reader, client_writer, domain, client_ip, self.download_limiter),
             )
 
         except Exception:
